@@ -485,3 +485,55 @@ fn an_empty_pool_prunes_checkpoints_added_for_other_pools() {
         vec![(h(123), None), (h(124), None), (h(125), None)],
     );
 }
+
+#[cfg(feature = "orchard")]
+#[test]
+fn retained_idle_checkpoint_can_rewind_after_its_source_checkpoint_is_pruned() {
+    use super::super::{checkpoint_positions, ensure_checkpoints};
+    use crate::data_api::anchor_retention::{AnchorRetention, AnchorRetentionInterval};
+    use std::num::NonZeroU32;
+    use zcash_protocol::zip318::BlockSpacing;
+
+    let retention = AnchorRetention::new(
+        h(0),
+        BlockSpacing::UNIFORM,
+        AnchorRetentionInterval::custom(NonZeroU32::new(16).unwrap()),
+    );
+    let mut tree = Tree::new(MemoryShardStore::empty(), MAX_CHECKPOINTS);
+    let mut commitments = leaves(0, 2, 15, None);
+    let mut expected = Frontier::<String, 6>::empty();
+    for (leaf, _) in commitments.iter().flatten() {
+        expected.append(leaf.clone());
+    }
+    // No Ironwood actions at height 16. Its checkpoint shares the last leaf
+    // of height 15, which falls outside the rolling window within this batch.
+    commitments.extend(leaves(2, 30, 17, None));
+    let subtrees = build_subtrees::<_, 3>(Position::from(0), &mut commitments, 8);
+    let frontier = Frontier::empty();
+    let missing = ensure_checkpoints([h(16)].iter(), &checkpoint_positions(&subtrees), &frontier);
+    update_tree(
+        "Ironwood",
+        &frontier,
+        h(0),
+        &mut tree,
+        Some(&retention),
+        subtrees.into_iter(),
+        missing.into_iter(),
+    )
+    .unwrap();
+
+    assert!(tree.store().get_checkpoint(&h(15)).unwrap().is_none());
+    assert_eq!(
+        tree.store()
+            .get_checkpoint(&h(16))
+            .unwrap()
+            .unwrap()
+            .position(),
+        expected.value().map(|v| v.position())
+    );
+    assert!(tree.truncate_to_checkpoint(&h(16)).unwrap());
+    assert_eq!(
+        tree.root_at_checkpoint_id(&h(16)).unwrap(),
+        Some(expected.root())
+    );
+}

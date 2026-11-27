@@ -1878,6 +1878,25 @@ where
         "{protocol} initial tree size at {frontier_height:?}: {:?}",
         frontier.tree_size()
     );
+    // An idle pool borrows the last action's position (possibly the frontier).
+    // Register its durable checkpoints before either insertion can prune that
+    // action's checkpoint. ShardTree keeps the leaf flag while any surviving
+    // checkpoint still references the position.
+    #[cfg(feature = "orchard")]
+    let mut rolling_checkpoints = Vec::new();
+    #[cfg(feature = "orchard")]
+    for (height, checkpoint) in missing_checkpoints {
+        if should_retain_anchor(anchor_retention, height) {
+            tree.ensure_retained(height)?;
+            tree.store_mut()
+                .add_checkpoint(height, checkpoint)
+                .map_err(ShardTreeError::Storage)?;
+        } else {
+            rolling_checkpoints.push((height, checkpoint));
+        }
+    }
+
+    retain_anchor_checkpoint(tree, anchor_retention, frontier_height)?;
     // We insert the frontier with `Checkpoint` retention because we need to be
     // able to truncate the tree back to this point.
     tree.insert_frontier(
@@ -1887,7 +1906,6 @@ where
             marking: Marking::Reference,
         },
     )?;
-    retain_anchor_checkpoint(tree, anchor_retention, frontier_height)?;
 
     let mut inserted_subtrees = false;
     for (subtree, checkpoints) in subtrees {
@@ -1914,7 +1932,7 @@ where
             .map_err(ShardTreeError::Storage)?
             .expect("At least one checkpoint was inserted (by insert_frontier)");
 
-        for (height, checkpoint) in missing_checkpoints {
+        for (height, checkpoint) in rolling_checkpoints {
             if height > min_checkpoint_height {
                 debug!(
                     "Adding missing {protocol} checkpoint for height: {:?}: {:?}",
@@ -1922,9 +1940,8 @@ where
                     checkpoint.position()
                 );
                 tree.store_mut()
-                    .add_checkpoint(height, checkpoint.clone())
+                    .add_checkpoint(height, checkpoint)
                     .map_err(ShardTreeError::Storage)?;
-                retain_anchor_checkpoint(tree, anchor_retention, height)?;
             }
         }
     }
