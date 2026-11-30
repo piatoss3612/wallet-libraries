@@ -537,3 +537,67 @@ fn retained_idle_checkpoint_can_rewind_after_its_source_checkpoint_is_pruned() {
         Some(expected.root())
     );
 }
+
+#[cfg(feature = "orchard")]
+#[test]
+fn rolling_idle_checkpoint_can_rewind_after_its_source_checkpoint_is_pruned() {
+    use super::super::{checkpoint_positions, ensure_checkpoints};
+    use crate::data_api::anchor_retention::{AnchorRetention, AnchorRetentionInterval};
+    use std::num::NonZeroU32;
+    use zcash_protocol::zip318::BlockSpacing;
+
+    let retention = AnchorRetention::new(
+        h(0),
+        BlockSpacing::UNIFORM,
+        AnchorRetentionInterval::custom(NonZeroU32::new(16).unwrap()),
+    );
+    let mut tree = Tree::new(MemoryShardStore::empty(), MAX_CHECKPOINTS);
+    let mut commitments = leaves(0, 2, 15, None);
+    commitments.extend(leaves(2, 6, 17, None));
+    let mut expected = Frontier::<String, 6>::empty();
+    for (leaf, _) in commitments.iter().flatten() {
+        expected.append(leaf.clone());
+    }
+    // Height 19 borrows position 5 from height 18. The newer source
+    // checkpoints in this batch exhaust the rolling budget before pruning ends.
+    commitments.extend(leaves(6, 38, 20, None));
+    let subtrees = build_subtrees::<_, 3>(Position::from(0), &mut commitments, 8);
+    let frontier = Frontier::empty();
+    let missing = ensure_checkpoints(
+        [h(16), h(19)].iter(),
+        &checkpoint_positions(&subtrees),
+        &frontier,
+    );
+    update_tree(
+        "Ironwood",
+        &frontier,
+        h(0),
+        &mut tree,
+        Some(&retention),
+        subtrees.into_iter(),
+        missing.into_iter(),
+    )
+    .unwrap();
+
+    assert!(tree.store().get_checkpoint(&h(18)).unwrap().is_none());
+    assert_eq!(
+        tree.store()
+            .get_checkpoint(&h(19))
+            .unwrap()
+            .unwrap()
+            .position(),
+        Some(Position::from(5))
+    );
+    assert!(
+        !tree
+            .store()
+            .retained_checkpoints()
+            .unwrap()
+            .contains(&h(19))
+    );
+    assert!(tree.truncate_to_checkpoint(&h(19)).unwrap());
+    assert_eq!(
+        tree.root_at_checkpoint_id(&h(19)).unwrap(),
+        Some(expected.root())
+    );
+}
