@@ -601,3 +601,81 @@ fn rolling_idle_checkpoint_can_rewind_after_its_source_checkpoint_is_pruned() {
         Some(expected.root())
     );
 }
+
+#[cfg(feature = "orchard")]
+#[test]
+fn failed_subtree_insert_leaves_rolling_idle_checkpoint_unpublished() {
+    use super::super::{checkpoint_positions, ensure_checkpoints};
+    use crate::data_api::anchor_retention::{AnchorRetention, AnchorRetentionInterval};
+    use std::{collections::BTreeSet, num::NonZeroU32};
+    use zcash_protocol::zip318::BlockSpacing;
+
+    let retention = AnchorRetention::new(
+        h(0),
+        BlockSpacing::UNIFORM,
+        AnchorRetentionInterval::custom(NonZeroU32::new(16).unwrap()),
+    );
+    let mut tree = Tree::new(MemoryShardStore::empty(), MAX_CHECKPOINTS);
+    tree.append("a".into(), Retention::Marked).unwrap();
+    let mut first_leaves = leaves(0, 2, 15, Some(0));
+    first_leaves.extend(leaves(2, 6, 17, None));
+    let mut expected = Frontier::<String, 6>::empty();
+    for (leaf, _) in first_leaves.iter().flatten() {
+        expected.append(leaf.clone());
+    }
+    let frontier = Frontier::empty();
+    let scan = |tree: &mut Tree, first_leaf: &str| {
+        let mut commitments = first_leaves.clone();
+        commitments[0] = Some((first_leaf.into(), Retention::Marked));
+        commitments.extend(leaves(6, 38, 21, None));
+        let subtrees = build_subtrees::<_, 3>(Position::from(0), &mut commitments, 8);
+        let missing = ensure_checkpoints(
+            [h(16), h(19), h(20)].iter(),
+            &checkpoint_positions(&subtrees),
+            &frontier,
+        );
+        update_tree(
+            "Ironwood",
+            &frontier,
+            h(0),
+            tree,
+            Some(&retention),
+            subtrees.into_iter(),
+            missing.into_iter(),
+        )
+    };
+
+    let error = scan(&mut tree, "conflicting leaf").unwrap_err();
+    assert!(matches!(
+        error,
+        shardtree::error::ShardTreeError::Insert(shardtree::error::InsertionError::Conflict(_))
+    ));
+    // The failing subtree did not insert position 5. Neither ordinary alias
+    // may be left behind, and only the durable policy may retain a height.
+    assert_eq!(
+        tree.max_leaf_position(None).unwrap(),
+        Some(Position::from(0))
+    );
+    for height in [h(16), h(19), h(20)] {
+        assert!(tree.store().get_checkpoint(&height).unwrap().is_none());
+    }
+    assert_eq!(
+        tree.store().retained_checkpoints().unwrap(),
+        BTreeSet::from([h(0), h(32)])
+    );
+
+    // Repeat with the matching first leaf on the same nontransactional store.
+    // The borrowed checkpoint is usable and does not consume durable retention.
+    scan(&mut tree, "a").unwrap();
+    assert!(tree.store().get_checkpoint(&h(18)).unwrap().is_none());
+    assert_eq!(
+        tree.store().retained_checkpoints().unwrap(),
+        BTreeSet::from([h(0), h(16), h(32)])
+    );
+    for height in [h(19), h(20)] {
+        assert_eq!(
+            tree.root_at_checkpoint_id(&height).unwrap(),
+            Some(expected.root())
+        );
+    }
+}

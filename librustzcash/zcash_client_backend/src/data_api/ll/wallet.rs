@@ -37,6 +37,11 @@ use super::{LowLevelWalletRead, LowLevelWalletWrite, TxMeta};
 mod positionless_checkpoints;
 use positionless_checkpoints::prune_positionless_checkpoints;
 
+#[cfg(feature = "orchard")]
+mod staged_checkpoints;
+#[cfg(feature = "orchard")]
+use staged_checkpoints::StagedCheckpoints;
+
 mod history_insertion;
 pub use history_insertion::stored_root_mismatches;
 use history_insertion::{
@@ -1920,79 +1925,84 @@ where
         frontier.tree_size()
     );
     let subtrees: Vec<_> = subtrees.collect();
+    let checkpoint_heights = || {
+        std::iter::once(frontier_height).chain(
+            subtrees
+                .iter()
+                .flat_map(|(_, checkpoints)| checkpoints.keys().copied()),
+        )
+    };
+    for height in checkpoint_heights() {
+        retain_anchor_checkpoint(tree, anchor_retention, height)?;
+    }
+
     #[cfg(feature = "orchard")]
-    let mut temporary_retention = Vec::new();
-    let update: Result<bool, ShardTreeError<S::Error>> = (|| {
-        let checkpoint_heights = || {
-            std::iter::once(frontier_height).chain(
-                subtrees
-                    .iter()
-                    .flat_map(|(_, checkpoints)| checkpoints.keys().copied()),
-            )
-        };
-        for height in checkpoint_heights() {
-            retain_anchor_checkpoint(tree, anchor_retention, height)?;
+    let (staged, retained_aliases, pending_rolling) = {
+        let mut staged = BTreeMap::new();
+        let mut rolling = Vec::new();
+        for (height, checkpoint) in missing_checkpoints {
+            if should_retain_anchor(anchor_retention, height) {
+                staged.insert(height, checkpoint);
+            } else {
+                rolling.push((height, checkpoint));
+            }
         }
 
-        #[cfg(feature = "orchard")]
-        let pending_rolling = {
-            let mut rolling = Vec::new();
-            for (height, checkpoint) in missing_checkpoints {
-                if should_retain_anchor(anchor_retention, height) {
-                    tree.ensure_retained(height)?;
-                    tree.store_mut()
-                        .add_checkpoint(height, checkpoint)
-                        .map_err(ShardTreeError::Storage)?;
+        let retained_aliases: BTreeSet<_> = staged.keys().copied().collect();
+        let mut pending = Vec::new();
+        if !rolling.is_empty() {
+            let mut retained = tree
+                .store()
+                .retained_checkpoints()
+                .map_err(ShardTreeError::Storage)?;
+            retained.extend(retained_aliases.iter().copied());
+            let floor = rolling_checkpoint_floor(
+                tree,
+                checkpoint_heights()
+                    .chain(retained_aliases.iter().copied())
+                    .collect(),
+                &retained,
+                frontier.value().is_some() || !subtrees.is_empty(),
+            )?;
+            // The frontier is Reference-marked. Each other position needs one
+            // checkpoint to protect it from pruning while the batch is inserted.
+            let mut protected_positions: BTreeSet<_> = frontier
+                .value()
+                .map(|value| value.position())
+                .into_iter()
+                .collect();
+            for (height, checkpoint) in rolling {
+                if floor.is_none_or(|floor| height <= floor) {
+                    continue;
+                }
+                if checkpoint
+                    .position()
+                    .is_some_and(|pos| protected_positions.insert(pos))
+                {
+                    staged.insert(height, checkpoint);
                 } else {
-                    rolling.push((height, checkpoint));
+                    pending.push((height, checkpoint));
                 }
             }
+        }
+        (staged, retained_aliases, pending)
+    };
 
-            let mut pending = Vec::new();
-            if !rolling.is_empty() {
-                let retained = tree
-                    .store()
-                    .retained_checkpoints()
-                    .map_err(ShardTreeError::Storage)?;
-                let floor = rolling_checkpoint_floor(
-                    tree,
-                    checkpoint_heights().collect(),
-                    &retained,
-                    frontier.value().is_some() || !subtrees.is_empty(),
-                )?;
-                // The frontier is inserted with Reference marking, so it
-                // cannot fold away. Each other position needs one checkpoint
-                // throughout insertion; aliases at the same position share it.
-                let mut protected_positions: BTreeSet<_> = frontier
-                    .value()
-                    .map(|value| value.position())
-                    .into_iter()
-                    .collect();
-                for (height, checkpoint) in rolling {
-                    if floor.is_none_or(|floor| height <= floor) {
-                        continue;
-                    }
-                    if checkpoint
-                        .position()
-                        .is_some_and(|pos| protected_positions.insert(pos))
-                    {
-                        if !retained.contains(&height) {
-                            tree.ensure_retained(height)?;
-                            temporary_retention.push(height);
-                        }
-                        tree.store_mut()
-                            .add_checkpoint(height, checkpoint)
-                            .map_err(ShardTreeError::Storage)?;
-                    } else {
-                        pending.push((height, checkpoint));
-                    }
-                }
-            }
-            pending
-        };
+    #[cfg(feature = "orchard")]
+    let mut staged_tree = {
+        let max_checkpoints = tree.max_checkpoints();
+        ShardTree::<_, DEPTH, SHARD_HEIGHT>::new(
+            StagedCheckpoints::new(tree.store_mut(), staged),
+            max_checkpoints,
+        )
+    };
 
-        // We insert the frontier with Checkpoint retention because we need to
-        // be able to truncate the tree back to this point.
+    let inserted_subtrees = !subtrees.is_empty();
+    {
+        #[cfg(feature = "orchard")]
+        let tree = &mut staged_tree;
+
+        // The frontier must remain available as an independent rewind point.
         tree.insert_frontier(
             frontier.clone(),
             Retention::Checkpoint {
@@ -2000,39 +2010,29 @@ where
                 marking: Marking::Reference,
             },
         )?;
-
-        let inserted_subtrees = !subtrees.is_empty();
         for (subtree, checkpoints) in subtrees {
             tree.insert_tree(subtree, checkpoints)?;
         }
+    }
 
-        #[cfg(feature = "orchard")]
+    #[cfg(feature = "orchard")]
+    {
+        // Publish aliases only after inserting the subtrees they reference.
+        // Only policy-retained heights get a persistent retention marker.
+        staged_tree
+            .into_store()
+            .persist(&retained_aliases)
+            .map_err(ShardTreeError::Storage)?;
         for (height, checkpoint) in pending_rolling {
             tree.store_mut()
                 .add_checkpoint(height, checkpoint)
                 .map_err(ShardTreeError::Storage)?;
         }
-
-        Ok(inserted_subtrees)
-    })();
-
-    #[cfg(feature = "orchard")]
-    {
-        // Release temporary protection only after all aliases are recorded.
-        // As before, pruning the ordinary window during the next insertion
-        // can remove these idle checkpoints.
-        let mut release = Ok(());
-        for height in temporary_retention {
-            release = release.and(tree.remove_retained_checkpoint(&height));
-        }
-        if update.is_ok() {
-            release?;
-        }
     }
 
     // An empty tree can gain positionless rows without triggering ShardTree
     // pruning. Bound those rows even when no subtrees were inserted.
-    if !update? {
+    if !inserted_subtrees {
         prune_positionless_checkpoints(tree)?;
     }
 
