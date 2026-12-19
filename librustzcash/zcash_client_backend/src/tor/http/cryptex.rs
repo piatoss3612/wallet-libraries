@@ -4,7 +4,11 @@ use std::{future::Future, pin::Pin};
 
 use futures_util::{future::join_all, join};
 use hyper::StatusCode;
+<<<<<<< HEAD
 use rand::{rng, seq::IteratorRandom};
+=======
+use rand::{Rng, seq::IteratorRandom};
+>>>>>>> 481be3b4a5e3d84d16e286e5475b4827ce7747b0
 use rust_decimal::Decimal;
 use tracing::{error, trace};
 
@@ -206,11 +210,14 @@ impl ExchangesBuilder {
 impl Client {
     /// Fetches the latest USD/ZEC exchange rate, derived from the given exchanges.
     ///
+    /// `rng` chooses which rate to drop when an odd number of rates is needed.
+    ///
     /// Returns:
     /// - `Ok(rate)` if at least one exchange request succeeds.
     /// - `Err(_)` if none of the exchange queries succeed.
     pub async fn get_latest_zec_to_usd_rate(
         &self,
+        rng: &mut impl Rng,
         exchanges: &Exchanges,
     ) -> Result<Decimal, Error> {
         self.ensure_bootstrapped().await?;
@@ -243,8 +250,13 @@ impl Client {
                 .next()
                 .expect("At least one request failed"));
         }
+<<<<<<< HEAD
         let evict_random = |s: &mut Vec<Decimal>| {
             if let Some(index) = (0..s.len()).choose(&mut rng()) {
+=======
+        let mut evict_random = |s: &mut Vec<Decimal>| {
+            if let Some(index) = (0..s.len()).choose(&mut *rng) {
+>>>>>>> 481be3b4a5e3d84d16e286e5475b4827ce7747b0
                 s.remove(index);
             }
         };
