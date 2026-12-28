@@ -480,6 +480,41 @@ fn broadcast_records_change_and_keeps_signed_notes_locked_through_rewinds() {
     );
 }
 
+/// Paying from shielded notes asks the service nothing about the wallet, so it needs no
+/// public discovery.
+#[tokio::test]
+async fn a_private_wallet_hands_over_a_payment_of_its_notes() {
+    use zcash_client_backend::data_api::transparent_ledger::{
+        TransparentLedgerMode::PrivateRequired, TransparentLedgerWrite as _,
+    };
+    let (mut st, keys, tip) = funded();
+    let db = st.wallet_mut().db_mut();
+    db.set_transparent_ledger_mode(PrivateRequired);
+    db.apply_transparent_policy(PrivateRequired).unwrap();
+    let to = recipient(&st, &keys);
+    let (id, quote) = propose(&mut st, &tip, &to).unwrap();
+    let mut signed = Pczt::parse(&quote.pczt.serialize(), st.network(), tip_target(&tip)).unwrap();
+    signed.finalize_io().unwrap();
+    signed
+        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+        .unwrap();
+    let sk = OrchardPoolTester::usk_to_sk(st.test_account().unwrap().usk());
+    signed
+        .sign_ironwood(&SpendAuthorizingKey::from(sk))
+        .unwrap();
+    let db = st.wallet_mut().db_mut();
+    db.store_signed_pq_transparent_payment(id, &signed.serialize(), &[])
+        .unwrap();
+    // The server refuses every request other than those for its network and tip.
+    let (index, mut client) = tests::discovery_tip::start_index(tip, |_| None).await;
+    let raw = db
+        .pq_transparent_payment_for_broadcast(id, &mut client)
+        .await
+        .unwrap();
+    assert!(Transaction::read(&raw[..], BranchId::Nu8).is_ok());
+    assert_eq!(index.lock().unwrap().served(), (1, 0));
+}
+
 #[test]
 fn another_spend_of_the_note_blocks_broadcast() {
     let (mut st, keys, tip) = funded();

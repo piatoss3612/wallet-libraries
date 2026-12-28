@@ -20,7 +20,7 @@ use zcash_primitives::transaction::{
     sighash::{SignableInput, V7ShieldedSighashes, V7SignatureHashes},
     v7::{ShieldedBundleType, V7Fields},
 };
-use zcash_protocol::{consensus::NetworkType, constants::V7_TX_VERSION, value::ZatBalance};
+use zcash_protocol::{TxId, consensus::NetworkType, constants::V7_TX_VERSION, value::ZatBalance};
 #[cfg(feature = "v3")]
 use {
     super::{legacy, legacy_wire, sapling_wire},
@@ -863,6 +863,20 @@ impl Pczt {
     /// coin from a coinbase transaction may fund only a payment without legacy or PQ
     /// transparent outputs. Regtest nodes allow such spends.
     pub fn verify_spent_coins(&self, funding: &[Transaction]) -> Result<(), Error> {
+        self.verify_spent_coins_or(funding, |_, _| None)
+    }
+
+    /// [`Self::verify_spent_coins`], where `recovered` supplies a PQ transparent coin, and
+    /// whether a coinbase transaction created it, when its transaction is not in `funding`.
+    ///
+    /// For coins a wallet recovered privately, without their funding transactions. The
+    /// signatures commit to each coin's value and lock, so a wrong record can only make
+    /// the transaction invalid.
+    pub fn verify_spent_coins_or(
+        &self,
+        funding: &[Transaction],
+        recovered: impl Fn(&TxId, u32) -> Option<(PqTxOut, bool)>,
+    ) -> Result<(), Error> {
         let by_txid: BTreeMap<_, _> = funding.iter().map(|tx| (tx.txid(), tx)).collect();
         let coinbase_allowed = self.network == NetworkType::Regtest
             || (self.legacy.outputs().is_empty() && self.pq.outputs().is_empty());
@@ -885,6 +899,17 @@ impl Pczt {
             }
         }
         for input in self.pq.inputs() {
+            if !by_txid.contains_key(input.prevout_txid()) {
+                let (coin, is_coinbase) = recovered(input.prevout_txid(), input.prevout_index())
+                    .ok_or(Error::EffectsMismatch)?;
+                if is_coinbase && !coinbase_allowed {
+                    return Err(Error::CoinbaseTransparentOutput);
+                }
+                if coin != *input.coin() {
+                    return Err(Error::EffectsMismatch);
+                }
+                continue;
+            }
             let tx = lookup(input.prevout_txid())?;
             let index = (input.prevout_index() as usize)
                 .checked_sub(tx.transparent_bundle().map_or(0, |b| b.vout.len()))

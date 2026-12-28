@@ -7,6 +7,10 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `v3::Pczt::verify_spent_coins_or` also accepts PQ transparent coins that a wallet recovered without their funding transactions.
+
 ## [0.2.0-rc.9] - 2026-12-22
 
 ### Added
