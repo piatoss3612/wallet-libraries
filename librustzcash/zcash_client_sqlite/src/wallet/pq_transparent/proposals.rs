@@ -11,6 +11,7 @@ use tonic::{Status, transport::Channel};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::OutPoint,
+    pq::ParameterSet,
 };
 use uuid::Uuid;
 use zcash_client_backend::{
@@ -22,12 +23,12 @@ use zcash_client_backend::{
     wallet::{LockOwner, OutputRef},
 };
 use zcash_primitives::transaction::{
-    Transaction, TransactionBranch, builder::default_tx_expiry_delta,
+    Transaction, TransactionBranch, builder::default_tx_expiry_delta, v7::PqTxOut,
 };
 use zcash_protocol::consensus::{
     BlockHeight, COINBASE_MATURITY_BLOCKS, NetworkUpgrade, Parameters,
 };
-use zcash_protocol::{TxId, consensus::BranchId};
+use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
 
 use super::{active_target, checked_discovery, coins, invalid};
 use crate::{
@@ -35,6 +36,52 @@ use crate::{
     error::{PqTransparentWalletError, RefusalReason, SqliteClientError},
     wallet,
 };
+
+fn unauthorized(error: pczt::v3::Error) -> PqTransparentWalletError {
+    match error {
+        pczt::v3::Error::CoinbaseTransparentOutput => {
+            PqTransparentWalletError::CoinbaseTransparentOutput
+        }
+        _ => PqTransparentWalletError::UnauthorizedReply,
+    }
+}
+
+/// See [`WalletDb::verify_pq_transparent_spent_coins`].
+fn verify_spent_coins(
+    conn: &Connection,
+    account: i64,
+    request: &Pczt,
+    funding: &[Transaction],
+) -> Result<(), SqliteClientError> {
+    let mut query = conn.prepare_cached(
+        "SELECT r.value_zat, k.commitment, t.is_coinbase FROM pq_transparent_receipts r
+         JOIN pq_transparent_keys k
+           ON (k.account_id, k.scope, k.key_index) = (r.account_id, r.scope, r.key_index)
+         JOIN pq_transparent_transactions t ON t.txid = r.txid
+         WHERE r.account_id = ?1 AND r.scope = 0 AND r.txid = ?2 AND r.output_index = ?3
+           AND length(t.raw) = 0",
+    )?;
+    let mut recovered = BTreeMap::new();
+    for input in request.pq_transparent().inputs() {
+        let (txid, index) = (*input.prevout_txid(), input.prevout_index());
+        let coin: Option<(u64, [u8; 32], bool)> = query
+            .query_row(params![account, txid.as_ref(), index], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        if let Some((value, commitment, is_coinbase)) = coin {
+            let value = Zatoshis::from_u64(value)
+                .map_err(|_| invalid("Invalid PQ transparent receipt value"))?;
+            let coin = PqTxOut::new(value, ParameterSet::Bonsai, commitment);
+            recovered.insert((txid, index), (coin, is_coinbase));
+        }
+    }
+    request
+        .verify_spent_coins_or(funding, |txid, index| {
+            recovered.get(&(*txid, index)).copied()
+        })
+        .map_err(|error| unauthorized(error).into())
+}
 
 /// A shared wallet may contain spends prepared by a build with Ironwood support.
 fn spends_ironwood_notes(proposal: &Pczt) -> Result<bool, SqliteClientError> {
@@ -220,19 +267,14 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
             let spends_notes = spends_ironwood_notes(&proposal)?;
             #[cfg(feature = "orchard")]
             let note_count = if spends_notes { proposal.ironwood_spend_nullifiers().map_err(|_| invalid("invalid Ironwood spends"))?.len() } else { 0 };
-            let tx = proposal
+            let combined = proposal
                 .combine(decode(signed_envelope)?)
-                .and_then(|combined| {
-                    combined.verify_spent_coins(funding)?;
-                    combined.finalize()
-                })
+                .map_err(unauthorized)?;
+            verify_spent_coins(conn, account, &combined, funding)?;
+            let tx = combined
+                .finalize()
                 .and_then(|signed| signed.extract())
-                .map_err(|error| match error {
-                    pczt::v3::Error::CoinbaseTransparentOutput => {
-                        PqTransparentWalletError::CoinbaseTransparentOutput
-                    }
-                    _ => PqTransparentWalletError::UnauthorizedReply,
-                })?;
+                .map_err(unauthorized)?;
             if spends_notes {
                 #[cfg(feature = "orchard")]
                 {
@@ -272,8 +314,26 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         })
     }
 
+    /// Checks every coin `request` spends against its transaction in `funding`. A PQ
+    /// transparent coin the account recovered privately has none, and is checked against
+    /// the wallet's receipt instead. Signers trust the coins a request claims, so call this
+    /// before signing.
+    pub fn verify_pq_transparent_spent_coins(
+        &self,
+        account: AccountUuid,
+        request: &Pczt,
+        funding: &[Transaction],
+    ) -> Result<(), SqliteClientError> {
+        let conn = self.conn.borrow();
+        let account = wallet::get_account_ref(conn, account)?.0;
+        verify_spent_coins(conn, account, request, funding)
+    }
+
     /// Returns signed bytes after checking account discovery and funding against the same
     /// indexed block. A mined copy of this payment also qualifies for an idempotent retry.
+    ///
+    /// Works in either transparent ledger mode, except that a payment of legacy coins needs
+    /// public discovery: checking those sends their addresses to the service.
     pub async fn pq_transparent_payment_for_broadcast(
         &mut self,
         id: Uuid,
@@ -292,12 +352,21 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
 
         client: &mut CompactTxStreamerClient<Channel>,
     ) -> Result<Vec<u8>, SqliteClientError> {
-        // The funding check below sends the payment's legacy addresses and its txid to the
-        // service, so it runs only where public discovery is allowed.
-        let generation = super::discovery::require_public_discovery(
-            self.conn.borrow(),
-            self.transparent_ledger_mode,
-        )?;
+        // The funding check below sends a payment's legacy addresses and its txid to the
+        // service, so a payment of legacy coins runs only where public discovery is allowed.
+        // Any other asks the service only for its network and tip.
+        let generation = if self.spends_legacy_coins(id, branch)? {
+            super::discovery::require_public_discovery(
+                self.conn.borrow(),
+                self.transparent_ledger_mode,
+            )?
+        } else {
+            wallet::transparent_ledger::applied_transparent_policy(
+                self.conn.borrow(),
+                self.transparent_ledger_mode,
+            )?
+            .generation
+        };
         check_index(client, self.params.network_type())
             .await
             .map_err(index)?;
@@ -325,6 +394,26 @@ impl<C: BorrowMut<Connection>, P: Parameters, CL, R> WalletDb<C, P, CL, R> {
         // Record the spend and pending change only after the network checks pass.
         let (_, current) = self.broadcast_candidate(id, branch, &tip, true)?;
         Ok(current)
+    }
+
+    fn spends_legacy_coins(
+        &self,
+        id: Uuid,
+        branch: TransactionBranch,
+    ) -> Result<bool, SqliteClientError> {
+        let conn = self.conn.borrow();
+        let encoded: Vec<u8> = conn
+            .query_row(
+                "SELECT envelope FROM pq_transparent_proposals WHERE id=?1 AND length(envelope)>0",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(PqTransparentWalletError::UnknownPayment)?;
+        let target = active_target(conn, &self.params)?;
+        let proposal = Pczt::parse_on_branch(&encoded, &self.params, target, branch)
+            .map_err(|_| invalid("invalid saved PQ transparent proposal"))?;
+        Ok(!proposal.transparent().inputs().is_empty())
     }
 
     pub(super) fn broadcast_candidate(

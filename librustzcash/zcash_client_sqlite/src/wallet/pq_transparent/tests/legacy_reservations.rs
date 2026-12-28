@@ -266,3 +266,39 @@ fn clearing_locked_outputs_releases_a_handed_over_hold_that_has_expired() {
         assert_eq!(clear(30), 1);
     });
 }
+
+/// Checking legacy coins names their addresses to the service, so without public
+/// discovery such a payment is refused before any request.
+#[tokio::test]
+async fn a_private_wallet_never_checks_a_legacy_funded_payment_at_the_index() {
+    use zcash_client_backend::data_api::transparent_ledger::{
+        TransparentLedgerMode::PrivateRequired, TransparentLedgerWrite as _,
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network(), test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(PrivateRequired);
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account_from_new_seed("Regtest", &SecretVec::new(vec![42; 32]), &birthday, None)
+        .unwrap();
+    db.apply_transparent_policy(PrivateRequired).unwrap();
+    db.update_chain_tip(12.into()).unwrap();
+    let account = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let id = reserve(&db.conn, account, [4; 32], 13.into()).unwrap();
+    let tip = zcash_client_backend::proto::service::BlockId {
+        height: 12,
+        hash: vec![7; 32],
+    };
+    let (index, mut client) = discovery_tip::start_index(tip, |_| None).await;
+    assert!(matches!(
+        db.pq_transparent_payment_for_broadcast(id, &mut client)
+            .await,
+        Err(SqliteClientError::PqTransparent(
+            PqTransparentWalletError::PrivateRetrievalRequired
+        ))
+    ));
+    assert_eq!(index.lock().unwrap().served(), (0, 0));
+}

@@ -380,6 +380,115 @@ fn shields_pq_transparent_coins_into_the_accounts_ironwood_pool() {
     assert_eq!(spent, largest);
 }
 
+/// A coin recovered privately has no funding transaction. It is spent on the strength of
+/// the wallet's receipt, in a wallet that keeps its lookups private throughout.
+#[tokio::test]
+async fn a_private_wallet_spends_a_coin_recovered_without_its_transaction() {
+    use zcash_client_backend::data_api::transparent_ledger::{
+        TransparentLedgerMode::PrivateRequired, TransparentLedgerWrite as _,
+    };
+    let network = network();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), network, test_clock(), test_rng())
+        .unwrap()
+        .with_transparent_ledger_mode(PrivateRequired);
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    let seed = SecretVec::new(vec![42; 32]);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(1.into(), BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account("Shielding", &seed, &birthday, None)
+        .unwrap();
+    db.apply_transparent_policy(PrivateRequired).unwrap();
+    db.update_chain_tip(11.into()).unwrap();
+    let mut signer = SeedPqSigner::new(&seed, &network, 12.into()).unwrap();
+    let index = |n| PqKeyIndex::new(n).unwrap();
+    let keys = signer
+        .keygen_public(
+            zip32::AccountId::ZERO,
+            PqKeyPolicy::first_slice(),
+            index(0)..index(10),
+        )
+        .unwrap();
+    super::tests::provision_through(&mut db, account, &mut signer, 10);
+    let account_id = wallet::get_account_ref(&db.conn, account).unwrap().0;
+    let txid = [9u8; 32];
+    db.conn
+        .execute(
+            "INSERT INTO pq_transparent_transactions(txid,mined_height,raw,is_coinbase)
+             VALUES (?1,11,X'',0)",
+            [txid],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO pq_transparent_receipts
+                (txid,output_index,account_id,scope,key_index,value_zat)
+             VALUES (?1,3,?2,0,0,?3)",
+            params![txid, account_id, COINS[0]],
+        )
+        .unwrap();
+    let tip = BlockId {
+        height: 11,
+        hash: vec![7; 32],
+    };
+    let scan = coverage::Scan::begin(&db.conn, &network, account_id, &tip).unwrap();
+    db.conn
+        .execute(
+            "UPDATE pq_transparent_keys SET scanned_height=?1,scanned_hash=?2,scanned_start=?3",
+            params![tip.height, &tip.hash, u32::from(scan.start)],
+        )
+        .unwrap();
+    let (id, quote) = db
+        .propose_pq_transparent_shielding(
+            account,
+            &tip,
+            crate::wallet::pq_transparent::one_confirmation(),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+    let mut signed = Pczt::parse(&quote.pczt.serialize(), &network, 12.into()).unwrap();
+    db.verify_pq_transparent_spent_coins(account, &signed, &[])
+        .unwrap();
+    signed.finalize_io().unwrap();
+    signed
+        .prove(&ProvingKey::build(OrchardCircuitVersion::PostNu6_3).unwrap())
+        .unwrap();
+    signed
+        .sign_bonsai(|request| {
+            let signatures = signer.sign(&[PqSignRequest {
+                origin: signed_origin(&keys, request.public_key()),
+                message: request.digest().to_vec(),
+                ctx: request.signing_context().into(),
+            }])?;
+            Ok::<_, zakura_pq_keys::PqSignerError>(Some(signatures.into_iter().next().unwrap().0))
+        })
+        .unwrap();
+    let reply = signed.serialize();
+    // The receipt is still checked: a request claiming another value, or a coinbase coin
+    // that may not fund it, is refused.
+    let receipt = |value: u64| {
+        db.conn
+            .execute("UPDATE pq_transparent_receipts SET value_zat=?1", [value])
+            .unwrap()
+    };
+    receipt(COINS[0] + 1);
+    assert!(matches!(
+        db.verify_pq_transparent_spent_coins(account, &signed, &[]),
+        Err(SqliteClientError::PqTransparent(
+            crate::error::PqTransparentWalletError::UnauthorizedReply
+        ))
+    ));
+    receipt(COINS[0]);
+    db.store_signed_pq_transparent_payment(id, &reply, &[])
+        .unwrap();
+    let (index, mut client) = tests::discovery_tip::start_index(tip, |_| None).await;
+    db.pq_transparent_payment_for_broadcast(id, &mut client)
+        .await
+        .unwrap();
+    assert_eq!(index.lock().unwrap().served(), (1, 0));
+}
+
 /// The signing-key origin of the provisioned key with this public key.
 fn signed_origin(
     keys: &[zakura_pq_keys::PqPublicKeyRecord],

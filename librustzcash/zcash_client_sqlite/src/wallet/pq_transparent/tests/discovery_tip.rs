@@ -56,6 +56,13 @@ pub(in crate::wallet::pq_transparent) struct Index {
     transactions: Vec<RawTransaction>,
 }
 
+impl Index {
+    /// The number of network checks and of address history reads served.
+    pub(in crate::wallet::pq_transparent) fn served(&self) -> (usize, usize) {
+        (self.info_calls, self.history_starts.len())
+    }
+}
+
 #[derive(Clone)]
 struct Server(Arc<Mutex<Index>>);
 

@@ -7,6 +7,15 @@ and this library adheres to Rust's notion of
 
 ## [Unreleased]
 
+### Added
+
+- `WalletDb::verify_pq_transparent_spent_coins` checks the coins a PQ transparent signing request spends before it is signed. A coin recovered privately, which has no funding transaction, is checked against the wallet's receipt.
+
+### Changed
+
+- `WalletDb::pq_transparent_payment_for_broadcast` works when private retrieval is required, unless the payment spends legacy transparent coins. Only checking those sends addresses to the service.
+- `WalletDb::store_signed_pq_transparent_payment` accepts a payment of privately recovered PQ transparent coins without their funding transactions.
+
 ## [0.2.0-rc.14] - 2026-12-22
 
 ### Added
